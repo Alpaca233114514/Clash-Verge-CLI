@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -69,6 +70,7 @@ type Proxy struct {
 	All     []string       `json:"all,omitempty"`
 	History []DelayHistory `json:"history,omitempty"`
 	Hidden  bool           `json:"hidden,omitempty"`
+	Alive   bool           `json:"alive,omitempty"`
 }
 
 // DelayHistory is one recorded health-check result.
@@ -83,8 +85,96 @@ type Delay struct {
 	MeanDelay int `json:"meanDelay,omitempty"`
 }
 
+// Port accepts both Mihomo's string-encoded ports and numeric ports returned by
+// compatible controllers.
+type Port uint16
+
+func (p *Port) UnmarshalJSON(data []byte) error {
+	raw := strings.TrimSpace(string(data))
+	if raw == "" || raw == "null" || raw == `""` {
+		*p = 0
+		return nil
+	}
+	if strings.HasPrefix(raw, `"`) {
+		value, err := strconv.Unquote(raw)
+		if err != nil {
+			return fmt.Errorf("decode port: %w", err)
+		}
+		raw = value
+	}
+	value, err := strconv.ParseUint(raw, 10, 16)
+	if err != nil {
+		return fmt.Errorf("decode port %q: %w", raw, err)
+	}
+	*p = Port(value)
+	return nil
+}
+
+// ConnectionMetadata contains the address and process fields used by cvctl.
+type ConnectionMetadata struct {
+	Network           string `json:"network"`
+	Type              string `json:"type"`
+	SourceIP          string `json:"sourceIP"`
+	DestinationIP     string `json:"destinationIP"`
+	SourcePort        Port   `json:"sourcePort"`
+	DestinationPort   Port   `json:"destinationPort"`
+	Host              string `json:"host"`
+	SniffHost         string `json:"sniffHost"`
+	Process           string `json:"process"`
+	ProcessPath       string `json:"processPath"`
+	InboundIP         string `json:"inboundIP"`
+	InboundPort       Port   `json:"inboundPort"`
+	InboundName       string `json:"inboundName"`
+	RemoteDestination string `json:"remoteDestination"`
+}
+
+// Connection is one active Mihomo connection.
+type Connection struct {
+	ID             string             `json:"id"`
+	Metadata       ConnectionMetadata `json:"metadata"`
+	Upload         int64              `json:"upload"`
+	Download       int64              `json:"download"`
+	Start          time.Time          `json:"start"`
+	Chains         []string           `json:"chains"`
+	ProviderChains []string           `json:"providerChains"`
+	Rule           string             `json:"rule"`
+	RulePayload    string             `json:"rulePayload"`
+}
+
+// ConnectionsSnapshot is returned by GET /connections.
+type ConnectionsSnapshot struct {
+	DownloadTotal int64        `json:"downloadTotal"`
+	UploadTotal   int64        `json:"uploadTotal"`
+	Connections   []Connection `json:"connections"`
+	Memory        uint64       `json:"memory"`
+}
+
+// SubscriptionInfo describes provider quota metadata when Mihomo exposes it.
+type SubscriptionInfo struct {
+	Upload   int64 `json:"upload"`
+	Download int64 `json:"download"`
+	Total    int64 `json:"total"`
+	Expire   int64 `json:"expire"`
+}
+
+// Provider describes one proxy provider returned by Mihomo.
+type Provider struct {
+	Name             string            `json:"name"`
+	Type             string            `json:"type"`
+	VehicleType      string            `json:"vehicleType"`
+	Proxies          []Proxy           `json:"proxies"`
+	TestURL          string            `json:"testUrl"`
+	ExpectedStatus   string            `json:"expectedStatus"`
+	UpdatedAt        *time.Time        `json:"updatedAt,omitempty"`
+	SubscriptionInfo *SubscriptionInfo `json:"subscriptionInfo,omitempty"`
+}
+
 type proxiesResponse struct {
 	Proxies map[string]Proxy `json:"proxies"`
+}
+
+type providersResponse struct {
+	Providers map[string]Provider `json:"providers"`
 }
 
 // New constructs a Mihomo API client. Only the stable HTTP(S) controller is
@@ -181,6 +271,55 @@ func (c *Client) ProxyDelay(ctx context.Context, name, testURL string, timeoutMS
 	var result Delay
 	err := c.request(ctx, http.MethodGet, []string{"proxies", name, "delay"}, query, nil, &result)
 	return result, err
+}
+
+func (c *Client) Connections(ctx context.Context) (ConnectionsSnapshot, error) {
+	var result ConnectionsSnapshot
+	err := c.request(ctx, http.MethodGet, []string{"connections"}, nil, nil, &result)
+	if result.Connections == nil {
+		result.Connections = make([]Connection, 0)
+	}
+	return result, err
+}
+
+func (c *Client) CloseConnection(ctx context.Context, id string) error {
+	return c.request(ctx, http.MethodDelete, []string{"connections", id}, nil, nil, nil)
+}
+
+func (c *Client) CloseAllConnections(ctx context.Context) error {
+	return c.request(ctx, http.MethodDelete, []string{"connections"}, nil, nil, nil)
+}
+
+func (c *Client) Providers(ctx context.Context) (map[string]Provider, error) {
+	var result providersResponse
+	if err := c.request(ctx, http.MethodGet, []string{"providers", "proxies"}, nil, nil, &result); err != nil {
+		return nil, err
+	}
+	if result.Providers == nil {
+		result.Providers = make(map[string]Provider)
+	}
+	return result.Providers, nil
+}
+
+func (c *Client) Provider(ctx context.Context, name string) (Provider, error) {
+	var result Provider
+	err := c.request(ctx, http.MethodGet, []string{"providers", "proxies", name}, nil, nil, &result)
+	return result, err
+}
+
+func (c *Client) UpdateProvider(ctx context.Context, name string) error {
+	return c.request(ctx, http.MethodPut, []string{"providers", "proxies", name}, nil, nil, nil)
+}
+
+func (c *Client) HealthCheckProvider(ctx context.Context, name string) error {
+	return c.request(
+		ctx,
+		http.MethodGet,
+		[]string{"providers", "proxies", name, "healthcheck"},
+		nil,
+		nil,
+		nil,
+	)
 }
 
 func (c *Client) request(
