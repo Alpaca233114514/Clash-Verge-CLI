@@ -6,9 +6,13 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Alpaca233114514/Clash-Verge-CLI/internal/client"
 )
@@ -221,6 +225,11 @@ func TestDoctorWarnsForNonLoopbackEndpoint(t *testing.T) {
 	}
 	if !strings.Contains(stdout, "API reachable: yes") {
 		t.Fatalf("output = %q", stdout)
+	}
+	for _, field := range []string{"Loopback: true", "TLS: false", "Authenticated: false", "Redirects disabled: true"} {
+		if !strings.Contains(stdout, field) {
+			t.Fatalf("doctor output missing %q: %q", field, stdout)
+		}
 	}
 }
 
@@ -450,5 +459,215 @@ func TestProviderUpdatePropagatesAPIError(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "503") ||
 		!strings.Contains(err.Error(), "update failed") {
 		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestRuleListFiltersAndShow(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"rules":[
+			{"index":0,"type":"DOMAIN","payload":"one.example","proxy":"Proxy","size":-1,"extra":{"disabled":false,"hitCount":2}},
+			{"index":1,"type":"DOMAIN-SUFFIX","payload":"two.example","proxy":"DIRECT","size":-1,"extra":{"disabled":true,"hitCount":9}},
+			{"index":2,"type":"DOMAIN","payload":"three.example","proxy":"Proxy","size":-1}
+		]}`))
+	}))
+	defer server.Close()
+	stdout, _, err := execute(t, server, "rule", "list", "--type", "domain", "--proxy", "Proxy", "--enabled", "--limit", "1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stdout, "one.example") || strings.Contains(stdout, "three.example") || strings.Contains(stdout, "two.example") {
+		t.Fatalf("filtered output = %q", stdout)
+	}
+	stdout, _, err = execute(t, server, "rule", "show", "1", "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rule client.Rule
+	if err := json.Unmarshal([]byte(stdout), &rule); err != nil || rule.Index != 1 || rule.Extra == nil || !rule.Extra.Disabled {
+		t.Fatalf("rule = %#v, decode error = %v", rule, err)
+	}
+	if _, _, err := execute(t, server, "rule", "show", "-1"); err == nil {
+		t.Fatal("negative rule index was accepted")
+	}
+	if _, _, err := execute(t, server, "rule", "list", "--enabled", "--disabled"); err == nil {
+		t.Fatal("mutually exclusive state filters were accepted")
+	}
+}
+
+func TestDNSQueryJSON(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/dns/query" || r.URL.Query().Get("name") != "example.com" || r.URL.Query().Get("type") != "AAAA" {
+			t.Errorf("request = %s?%s", r.URL.Path, r.URL.RawQuery)
+		}
+		_, _ = w.Write([]byte(`{"Status":0,"Question":[{"Name":"example.com.","Qtype":28,"Qclass":1}],"RA":true,"Answer":[{"name":"example.com.","type":28,"TTL":30,"data":"2001:db8::1"}]}`))
+	}))
+	defer server.Close()
+	stdout, _, err := execute(t, server, "dns", "query", "example.com", "--type", "aaaa", "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result map[string]any
+	if err := json.Unmarshal([]byte(stdout), &result); err != nil {
+		t.Fatal(err)
+	}
+	if result["status"] != float64(0) || result["recursion_available"] != true {
+		t.Fatalf("DNS result = %#v", result)
+	}
+}
+
+func TestTrafficAndMemorySnapshots(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher := w.(http.Flusher)
+		switch r.URL.Path {
+		case "/traffic":
+			_, _ = w.Write([]byte(`{"up":10,"down":20,"upTotal":30,"downTotal":40}` + "\n"))
+			flusher.Flush()
+		case "/memory":
+			_, _ = w.Write([]byte(`{"inuse":0,"oslimit":0}` + "\n" + `{"inuse":2048,"oslimit":4096}` + "\n"))
+			flusher.Flush()
+		}
+	}))
+	defer server.Close()
+	stdout, _, err := execute(t, server, "traffic", "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var traffic map[string]any
+	if err := json.Unmarshal([]byte(stdout), &traffic); err != nil || traffic["up_total"] != float64(30) {
+		t.Fatalf("traffic = %#v, error = %v", traffic, err)
+	}
+	stdout, _, err = execute(t, server, "memory", "--json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var memory map[string]any
+	if err := json.Unmarshal([]byte(stdout), &memory); err != nil || memory["in_use"] != float64(2048) {
+		t.Fatalf("memory = %#v, error = %v", memory, err)
+	}
+}
+
+func TestTrafficWatchUsesNDJSONAndContextCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"up":1,"down":2,"upTotal":3,"downTotal":4}` + "\n"))
+		w.(http.Flusher).Flush()
+		time.AfterFunc(100*time.Millisecond, cancel)
+		<-ctx.Done()
+	}))
+	defer server.Close()
+	t.Setenv("CVCTL_ENDPOINT", "")
+	t.Setenv("CVCTL_SECRET", "")
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	root := NewRootCommand(&stdout, &stderr)
+	root.SetArgs([]string{"--endpoint", server.URL, "traffic", "--watch", "--json"})
+	if err := root.ExecuteContext(ctx); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+	if len(lines) == 0 || lines[0] == "" {
+		t.Fatalf("watch output = %q", stdout.String())
+	}
+	for _, line := range lines {
+		var sample map[string]any
+		if err := json.Unmarshal([]byte(line), &sample); err != nil {
+			t.Fatalf("NDJSON line %q: %v", line, err)
+		}
+	}
+}
+
+func TestSecretSourcesAndDeprecation(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer file-secret" {
+			t.Errorf("authorization = %q", r.Header.Get("Authorization"))
+		}
+		_, _ = w.Write([]byte(`{"version":"test"}`))
+	}))
+	defer server.Close()
+	path := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(path, []byte("file-secret\r\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, err := execute(t, server, "--secret-file", path, "doctor", "--json")
+	if err != nil || stderr != "" || !json.Valid([]byte(stdout)) {
+		t.Fatalf("file secret stdout=%q stderr=%q error=%v", stdout, stderr, err)
+	}
+
+	t.Setenv("CVCTL_ENDPOINT", "")
+	t.Setenv("CVCTL_SECRET", "")
+	var out bytes.Buffer
+	var errOut bytes.Buffer
+	root := NewRootCommand(&out, &errOut)
+	root.SetIn(strings.NewReader("file-secret\n"))
+	root.SetArgs([]string{"--endpoint", server.URL, "--secret-stdin", "doctor", "--json"})
+	if err := root.Execute(); err != nil || !json.Valid(out.Bytes()) {
+		t.Fatalf("stdin secret stdout=%q stderr=%q error=%v", out.String(), errOut.String(), err)
+	}
+
+	_, stderr, err = execute(t, server, "--secret", "file-secret", "doctor", "--json")
+	if err != nil || !strings.Contains(stderr, "deprecated") {
+		t.Fatalf("deprecated stderr=%q error=%v", stderr, err)
+	}
+	if _, _, err := execute(t, server, "--secret", "file-secret", "--secret-file", path, "doctor"); err == nil {
+		t.Fatal("multiple explicit secret sources were accepted")
+	}
+}
+
+func TestSecretInputBounds(t *testing.T) {
+	accepted := strings.Repeat("s", maxSecretBytes)
+	if secret, err := readSecret(strings.NewReader(accepted)); err != nil || secret != accepted {
+		t.Fatalf("maximum secret length failed: length=%d error=%v", len(secret), err)
+	}
+	if _, err := readSecret(strings.NewReader(accepted + "x")); err == nil {
+		t.Fatal("oversized secret was accepted")
+	}
+	if _, err := readSecret(strings.NewReader("secret\x00value")); err == nil {
+		t.Fatal("NUL secret was accepted")
+	}
+	if _, err := readSecret(strings.NewReader("\r\n")); err == nil {
+		t.Fatal("empty secret was accepted")
+	}
+}
+
+func TestStatusRequestsVersionAndConfigConcurrently(t *testing.T) {
+	var arrived atomic.Int32
+	release := make(chan struct{})
+	var once sync.Once
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if arrived.Add(1) == 2 {
+			once.Do(func() { close(release) })
+		}
+		select {
+		case <-release:
+		case <-time.After(time.Second):
+			t.Error("requests were not concurrent")
+		}
+		if r.URL.Path == "/version" {
+			_, _ = w.Write([]byte(`{"version":"v1"}`))
+		} else {
+			_, _ = w.Write([]byte(`{"mode":"rule"}`))
+		}
+	}))
+	defer server.Close()
+	if _, _, err := execute(t, server, "status", "--json"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHumanOutputSanitizesTerminalControls(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/version" {
+			_, _ = w.Write([]byte(`{"version":"v1\u001b[31m\nspoof"}`))
+		} else {
+			_, _ = w.Write([]byte(`{"mode":"rule\u202e"}`))
+		}
+	}))
+	defer server.Close()
+	stdout, _, err := execute(t, server, "status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.ContainsRune(stdout, '\x1b') || strings.ContainsRune(stdout, '\u202e') || strings.Contains(stdout, "\nspoof") {
+		t.Fatalf("unsafe output = %q", stdout)
 	}
 }

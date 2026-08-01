@@ -8,7 +8,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestVersionSendsBearerSecret(t *testing.T) {
@@ -429,6 +432,255 @@ func TestProviderGetPropagatesNotFound(t *testing.T) {
 	if !errors.As(err, &apiError) || apiError.StatusCode != http.StatusNotFound {
 		t.Fatalf("error = %#v", err)
 	}
+}
+
+func TestRulesAndDNSQuery(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rules":
+			_, _ = io.WriteString(w, `{"rules":[{"index":2,"type":"DOMAIN","payload":"example.com","proxy":"Proxy","size":-1,"extra":{"disabled":false,"hitCount":3}}]}`)
+		case "/dns/query":
+			if r.URL.Query().Get("name") != "example.com" || r.URL.Query().Get("type") != "AAAA" {
+				t.Errorf("query = %q", r.URL.RawQuery)
+			}
+			_, _ = io.WriteString(w, `{"Status":0,"Question":[{"Name":"example.com.","Qtype":28,"Qclass":1}],"RA":true,"Answer":[{"name":"example.com.","type":28,"TTL":60,"data":"2001:db8::1"}],"future":"ignored"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	api, err := New(server.URL, "", server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules, err := api.Rules(context.Background())
+	if err != nil || len(rules) != 1 || rules[0].Index != 2 || rules[0].Extra == nil || rules[0].Extra.HitCount != 3 {
+		t.Fatalf("Rules() = %#v, %v", rules, err)
+	}
+	response, err := api.DNSQuery(context.Background(), "example.com", "AAAA")
+	if err != nil || response.Status != 0 || !response.Available || len(response.Answer) != 1 || response.Answer[0].TTL != 60 {
+		t.Fatalf("DNSQuery() = %#v, %v", response, err)
+	}
+}
+
+func TestStreamingSnapshotsAreBoundedAndMemorySkipsCompatibilityZero(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		flusher := w.(http.Flusher)
+		switch r.URL.Path {
+		case "/traffic":
+			_, _ = io.WriteString(w, `{"up":1`)
+			flusher.Flush()
+			_, _ = io.WriteString(w, `,"down":2,"upTotal":3,"downTotal":4}`+"\n")
+			flusher.Flush()
+		case "/memory":
+			_, _ = io.WriteString(w, `{"inuse":0,"oslimit":0}`+"\n")
+			flusher.Flush()
+			_, _ = io.WriteString(w, `{"inuse":4096,"oslimit":8192}`+"\n")
+			flusher.Flush()
+		}
+	}))
+	defer server.Close()
+	api, err := NewWithOptions(server.URL, "", Options{HTTPDoer: server.Client(), RequestTimeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	traffic, err := api.TrafficSnapshot(context.Background())
+	if err != nil || traffic.Up != 1 || traffic.DownTotal != 4 {
+		t.Fatalf("TrafficSnapshot() = %#v, %v", traffic, err)
+	}
+	memory, err := api.MemorySnapshot(context.Background())
+	if err != nil || memory.InUse != 4096 || memory.OSLimit != 8192 {
+		t.Fatalf("MemorySnapshot() = %#v, %v", memory, err)
+	}
+}
+
+func TestStreamIdleTimeoutAndOversizedRecord(t *testing.T) {
+	t.Parallel()
+	t.Run("idle", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		}))
+		defer server.Close()
+		api, err := New(server.URL, "", server.Client())
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = api.StreamTraffic(context.Background(), 20*time.Millisecond, func(Traffic) error { return nil })
+		if !errors.Is(err, ErrStreamIdleTimeout) {
+			t.Fatalf("error = %v, want ErrStreamIdleTimeout", err)
+		}
+	})
+	t.Run("oversized record", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, strings.Repeat("x", maxStreamRecordBytes+1)+"\n")
+		}))
+		defer server.Close()
+		api, err := New(server.URL, "", server.Client())
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = api.StreamTraffic(context.Background(), time.Second, func(Traffic) error { return nil })
+		if err == nil || !strings.Contains(err.Error(), "token too long") {
+			t.Fatalf("error = %v", err)
+		}
+	})
+}
+
+func TestStreamStopClosesBodyAndUnblocksReader(t *testing.T) {
+	t.Parallel()
+	body := newBlockingReadCloser(`{"up":1,"down":2}` + "\n")
+	doer := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Body: body, Header: make(http.Header), Request: r}, nil
+	})
+	api, err := New("https://localhost:9090", "", doer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = api.StreamTraffic(context.Background(), time.Second, func(Traffic) error { return errStopStream })
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-body.closed:
+	case <-time.After(time.Second):
+		t.Fatal("response body was not closed")
+	}
+	select {
+	case <-body.readerDone:
+	case <-time.After(time.Second):
+		t.Fatal("stream reader did not exit after body close")
+	}
+}
+
+func TestSecureEndpointAndRedirectPolicy(t *testing.T) {
+	t.Parallel()
+	if _, err := NewWithOptions("http://example.com:9090", "secret", Options{}); err == nil {
+		t.Fatal("non-loopback plaintext secret was accepted")
+	}
+	if _, err := NewWithOptions("http://example.com:9090", "secret", Options{AllowInsecureRemote: true}); err != nil {
+		t.Fatalf("explicit insecure override failed: %v", err)
+	}
+	if _, err := NewWithOptions("https://example.com:9090", "secret", Options{}); err != nil {
+		t.Fatalf("remote HTTPS failed: %v", err)
+	}
+
+	var destinationHit atomic.Bool
+	destination := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		destinationHit.Store(true)
+	}))
+	defer destination.Close()
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", destination.URL)
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer source.Close()
+	api, err := NewWithOptions(source.URL, "secret", Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = api.Version(context.Background())
+	var apiError *APIError
+	if !errors.As(err, &apiError) || apiError.StatusCode != http.StatusFound {
+		t.Fatalf("redirect error = %#v", err)
+	}
+	if destinationHit.Load() {
+		t.Fatal("redirect destination was contacted")
+	}
+}
+
+func TestErrorResponseIsSanitizedAndBounded(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = io.WriteString(w, `{"message":"bad\u001b[31m\n`+strings.Repeat("x", maxErrorDisplayRunes+100)+`"}`)
+	}))
+	defer server.Close()
+	api, err := New(server.URL, "", server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = api.Version(context.Background())
+	if err == nil || strings.ContainsRune(err.Error(), '\x1b') || strings.Contains(err.Error(), "\n") {
+		t.Fatalf("unsafe error = %q", err)
+	}
+	if len([]rune(err.Error())) > maxErrorDisplayRunes+100 {
+		t.Fatalf("error was not bounded: %d runes", len([]rune(err.Error())))
+	}
+}
+
+func TestSuccessResponseLimit(t *testing.T) {
+	t.Parallel()
+	doer := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body := `{"version":"` + strings.Repeat("x", maxResponseBytes) + `"}`
+		return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header), Request: r}, nil
+	})
+	api, err := New("https://localhost:9090", "", doer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = api.Version(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
+func BenchmarkStreamTraffic(b *testing.B) {
+	const records = 1000
+	payload := strings.Repeat(`{"up":1,"down":2,"upTotal":3,"downTotal":4}`+"\n", records)
+	doer := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Status: "200 OK", Body: io.NopCloser(strings.NewReader(payload)), Header: make(http.Header), Request: r}, nil
+	})
+	api, err := New("https://localhost:9090", "", doer)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		count := 0
+		err := api.StreamTraffic(context.Background(), time.Minute, func(Traffic) error {
+			count++
+			return nil
+		})
+		if !errors.Is(err, io.EOF) || count != records {
+			b.Fatalf("count=%d error=%v", count, err)
+		}
+	}
+}
+
+type blockingReadCloser struct {
+	reader     *strings.Reader
+	closed     chan struct{}
+	readerDone chan struct{}
+	closeOnce  sync.Once
+	doneOnce   sync.Once
+}
+
+func newBlockingReadCloser(initial string) *blockingReadCloser {
+	return &blockingReadCloser{
+		reader:     strings.NewReader(initial),
+		closed:     make(chan struct{}),
+		readerDone: make(chan struct{}),
+	}
+}
+
+func (r *blockingReadCloser) Read(payload []byte) (int, error) {
+	if r.reader.Len() > 0 {
+		return r.reader.Read(payload)
+	}
+	<-r.closed
+	r.doneOnce.Do(func() { close(r.readerDone) })
+	return 0, io.EOF
+}
+
+func (r *blockingReadCloser) Close() error {
+	r.closeOnce.Do(func() { close(r.closed) })
+	return nil
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
